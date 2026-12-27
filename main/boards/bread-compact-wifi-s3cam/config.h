@@ -191,8 +191,9 @@
 #define DISPLAY_SWAP_XY false
 #define DISPLAY_INVERT_COLOR    false
 #define DISPLAY_RGB_ORDER  LCD_RGB_ELEMENT_ORDER_RGB
-#define DISPLAY_OFFSET_X  0
-#define DISPLAY_OFFSET_Y  0
+// ST7735 显存 132x162，128x160 面板多出 2 列/1 行；不补偏移，边缘就会花屏/亮线
+#define DISPLAY_OFFSET_X  2
+#define DISPLAY_OFFSET_Y  1
 #define DISPLAY_BACKLIGHT_OUTPUT_INVERT false
 #define DISPLAY_SPI_MODE 0
 #endif
