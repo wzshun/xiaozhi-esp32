@@ -60,6 +60,7 @@ static const gc9a01_lcd_init_cmd_t gc9107_lcd_init_cmds[] = {
  
 /* ================= 电机控制（DRV8833）开始 ================= */
 #include <driver/ledc.h>
+#include <driver/gpio.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -87,6 +88,13 @@ void MotorCoast() {
     MotorSetDuty(LEDC_CHANNEL_3, 0);
     MotorSetDuty(LEDC_CHANNEL_4, 0);
 }
+// 刹车：同一通道两个输入同时为高，绕组短接，能立刻停住
+void MotorBrake() {
+    MotorSetDuty(LEDC_CHANNEL_1, 255);
+    MotorSetDuty(LEDC_CHANNEL_2, 255);
+    MotorSetDuty(LEDC_CHANNEL_3, 255);
+    MotorSetDuty(LEDC_CHANNEL_4, 255);
+}
 
 // 左轮前进改 AIN1、后退改 AIN2；右轮同理。哪个方向反了，交换这两根线即可。
 void MotorDrive(int left, int right) {
@@ -106,10 +114,28 @@ void MotorRun(int left, int right, int duration_ms) {
     if (duration_ms > 0) {
         vTaskDelay(pdMS_TO_TICKS(duration_ms));
     }
+    MotorBrake();
+    vTaskDelay(pdMS_TO_TICKS(100));
     MotorCoast();
 }
 
+// 上电第一件事：把 4 个驱动脚配置成输出并拉低，避免悬空导致电机飞转
+void MotorAllLow() {
+    const gpio_num_t pins[4] = {MOTOR_AIN1, MOTOR_AIN2, MOTOR_BIN1, MOTOR_BIN2};
+    for (int i = 0; i < 4; ++i) {
+        gpio_config_t io = {};
+        io.pin_bit_mask = (1ULL << pins[i]);
+        io.mode = GPIO_MODE_OUTPUT;
+        io.pull_up_en = GPIO_PULLUP_DISABLE;
+        io.pull_down_en = GPIO_PULLDOWN_ENABLE;
+        io.intr_type = GPIO_INTR_DISABLE;
+        gpio_config(&io);
+        gpio_set_level(pins[i], 0);
+    }
+}
+
 void MotorInit() {
+    MotorAllLow();
     ledc_timer_config_t timer_cfg = {};
     timer_cfg.speed_mode = MOTOR_MODE;
     timer_cfg.duty_resolution = MOTOR_RES;
@@ -291,7 +317,7 @@ private:
         config.pin_reset = CAMERA_PIN_RESET;
         config.xclk_freq_hz = XCLK_FREQ_HZ;
         config.pixel_format = PIXFORMAT_RGB565;
-        config.frame_size = FRAMESIZE_VGA;
+        config.frame_size = FRAMESIZE_QVGA;
         config.jpeg_quality = 12;
         config.fb_count = 1;
         config.fb_location = CAMERA_FB_IN_PSRAM;
@@ -313,13 +339,13 @@ private:
 public:
     CompactWifiBoardS3Cam() :
         boot_button_(BOOT_BUTTON_GPIO) {
+        MotorInit();  // 先把四个电机脚拉低并配成输出，再初始化其它外设，避免上电飞转
 #ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
         InitializeSpi();
         InitializeLcdDisplay();
 #endif
         InitializeButtons();
         InitializeCamera();
-        MotorInit();
         MotorRegisterTools();
 #ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
         if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
