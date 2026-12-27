@@ -31,10 +31,20 @@ static constexpr bool kConfiguredVFlip = false;
 #endif
 
 Esp32Camera::Esp32Camera(const camera_config_t& config) {
-    esp_err_t err = esp_camera_init(&config);
+    // 只保存配置，不在这里打开摄像头。上电就 esp_camera_init 会让驱动持续 DMA
+    // 往 PSRAM 写帧，挤占 WiFi / 显示 / 音频的带宽，导致连不上网、界面卡死。
+    config_ = config;
+    ESP_LOGI(TAG, "Camera configured (lazy init): format=%d", config_.pixel_format);
+}
+
+bool Esp32Camera::EnsureInit() {
+    if (inited_) {
+        return true;
+    }
+    esp_err_t err = esp_camera_init(&config_);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_camera_init failed with error 0x%x", err);
-        return;
+        return false;
     }
 
     sensor_t* s = esp_camera_sensor_get();
@@ -46,26 +56,33 @@ Esp32Camera::Esp32Camera(const camera_config_t& config) {
         s->set_hmirror(s, kConfiguredHMirror ? 1 : 0);
         s->set_vflip(s, kConfiguredVFlip ? 1 : 0);
 #endif
-        ESP_LOGI(TAG, "Camera initialized: format=%d", config.pixel_format);
+        ESP_LOGI(TAG, "Camera initialized: format=%d", config_.pixel_format);
     }
 
+    inited_ = true;
     streaming_on_ = true;
+    return true;
+}
+
+void Esp32Camera::ReleaseStream() {
+    if (current_fb_) {
+        esp_camera_fb_return(current_fb_);
+        current_fb_ = nullptr;
+    }
+    if (encode_buf_) {
+        heap_caps_free(encode_buf_);
+        encode_buf_ = nullptr;
+        encode_buf_size_ = 0;
+    }
+    if (inited_) {
+        esp_camera_deinit();
+        inited_ = false;
+    }
+    streaming_on_ = false;
 }
 
 Esp32Camera::~Esp32Camera() {
-    if (streaming_on_) {
-        if (current_fb_) {
-            esp_camera_fb_return(current_fb_);
-            current_fb_ = nullptr;
-        }
-        if (encode_buf_) {
-            heap_caps_free(encode_buf_);
-            encode_buf_ = nullptr;
-            encode_buf_size_ = 0;
-        }
-        esp_camera_deinit();
-        streaming_on_ = false;
-    }
+    ReleaseStream();
 }
 
 void Esp32Camera::SetExplainUrl(const std::string& url, const std::string& token) {
@@ -78,7 +95,7 @@ bool Esp32Camera::Capture() {
         encoder_thread_.join();
     }
 
-    if (!streaming_on_) {
+    if (!EnsureInit()) {
         return false;
     }
 
@@ -314,5 +331,7 @@ std::expected<std::string, std::string> Esp32Camera::Explain(const std::string& 
              "Explain image size=%dx%d, compressed size=%d, remain stack size=%d, question=%s\n%s",
              current_fb_->width, current_fb_->height, (int)jpeg_size, (int)remain_stack_size,
              question.c_str(), result.c_str());
+    // 上传完就关掉摄像头，把 PSRAM 带宽和 3.3V 负载还回去
+    ReleaseStream();
     return result;
 }
