@@ -9,7 +9,10 @@
                 "camera_vflip": false
             },
             "sdkconfig_append": [
-                "CONFIG_LCD_ST7735_128X160=y"
+                "CONFIG_LCD_ST7735_128X160=y",
+                "CONFIG_CAMERA_OV3660=y",
+                "CONFIG_CAMERA_OV3660_AUTO_DETECT_DVP_INTERFACE_SENSOR=y",
+                "CONFIG_CAMERA_OV3660_DVP_YUV422_240X240_24FPS=y"
             ]
         }
     ]
