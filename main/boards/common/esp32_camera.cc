@@ -331,7 +331,5 @@ std::expected<std::string, std::string> Esp32Camera::Explain(const std::string& 
              "Explain image size=%dx%d, compressed size=%d, remain stack size=%d, question=%s\n%s",
              current_fb_->width, current_fb_->height, (int)jpeg_size, (int)remain_stack_size,
              question.c_str(), result.c_str());
-    // 上传完就关掉摄像头，把 PSRAM 带宽和 3.3V 负载还回去
-    ReleaseStream();
     return result;
 }
