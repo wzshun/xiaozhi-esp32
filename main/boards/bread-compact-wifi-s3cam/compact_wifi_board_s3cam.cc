@@ -58,6 +58,159 @@ static const gc9a01_lcd_init_cmd_t gc9107_lcd_init_cmds[] = {
 };
 #endif
  
+/* ================= 电机控制（DRV8833）开始 ================= */
+#include <driver/ledc.h>
+#include <esp_timer.h>
+
+namespace {
+
+constexpr gpio_num_t MOTOR_AIN1 = GPIO_NUM_3;
+constexpr gpio_num_t MOTOR_AIN2 = GPIO_NUM_46;
+constexpr gpio_num_t MOTOR_BIN1 = GPIO_NUM_14;
+constexpr gpio_num_t MOTOR_BIN2 = GPIO_NUM_48;
+
+constexpr ledc_mode_t      MOTOR_MODE  = LEDC_HIGH_SPEED_MODE;
+constexpr ledc_timer_t     MOTOR_TIMER = LEDC_TIMER_0;
+constexpr ledc_timer_bit_t MOTOR_RES   = LEDC_TIMER_8_BIT;
+constexpr uint32_t         MOTOR_FREQ  = 20000;
+
+// 哪个轮子转向反了，就把对应的 1 改成 -1
+constexpr int MOTOR_DIR_LEFT  = 1;
+constexpr int MOTOR_DIR_RIGHT = 1;
+
+esp_timer_handle_t motor_stop_timer = nullptr;
+
+void MotorSetDuty(ledc_channel_t ch, int duty) {
+    ledc_set_duty(MOTOR_MODE, ch, duty);
+    ledc_update_duty(MOTOR_MODE, ch);
+}
+
+void MotorCoast() {
+    MotorSetDuty(LEDC_CHANNEL_0, 0);
+    MotorSetDuty(LEDC_CHANNEL_1, 0);
+    MotorSetDuty(LEDC_CHANNEL_2, 0);
+    MotorSetDuty(LEDC_CHANNEL_3, 0);
+}
+
+void MotorDrive(int left, int right) {
+    left  = left  * MOTOR_DIR_LEFT;
+    right = right * MOTOR_DIR_RIGHT;
+    MotorSetDuty(LEDC_CHANNEL_0, left  > 0 ?  left : 0);
+    MotorSetDuty(LEDC_CHANNEL_1, left  < 0 ? -left : 0);
+    MotorSetDuty(LEDC_CHANNEL_2, right > 0 ?  right : 0);
+    MotorSetDuty(LEDC_CHANNEL_3, right < 0 ? -right : 0);
+}
+
+void MotorRun(int left, int right, int duration_ms) {
+    if (motor_stop_timer != nullptr) {
+        esp_timer_stop(motor_stop_timer);
+    }
+    MotorDrive(left, right);
+    if (duration_ms > 0 && motor_stop_timer != nullptr) {
+        esp_timer_start_once(motor_stop_timer, (uint64_t)duration_ms * 1000);
+    }
+}
+
+void MotorInit() {
+    ledc_timer_config_t timer_cfg = {};
+    timer_cfg.speed_mode = MOTOR_MODE;
+    timer_cfg.duty_resolution = MOTOR_RES;
+    timer_cfg.timer_num = MOTOR_TIMER;
+    timer_cfg.freq_hz = MOTOR_FREQ;
+    timer_cfg.clk_cfg = LEDC_AUTO_CLK;
+    ESP_ERROR_CHECK(ledc_timer_config(&timer_cfg));
+
+    const gpio_num_t pins[4] = {MOTOR_AIN1, MOTOR_AIN2, MOTOR_BIN1, MOTOR_BIN2};
+    for (int i = 0; i < 4; ++i) {
+        ledc_channel_config_t ch_cfg = {};
+        ch_cfg.gpio_num = pins[i];
+        ch_cfg.speed_mode = MOTOR_MODE;
+        ch_cfg.channel = static_cast<ledc_channel_t>(i);
+        ch_cfg.intr_type = LEDC_INTR_DISABLE;
+        ch_cfg.timer_sel = MOTOR_TIMER;
+        ch_cfg.duty = 0;
+        ch_cfg.hpoint = 0;
+        ESP_ERROR_CHECK(ledc_channel_config(&ch_cfg));
+    }
+    MotorCoast();
+
+    esp_timer_create_args_t args = {};
+    args.callback = [](void*) { MotorCoast(); };
+    args.dispatch_method = ESP_TIMER_TASK;
+    args.name = "motor_stop";
+    args.skip_unhandled_events = true;
+    ESP_ERROR_CHECK(esp_timer_create(&args, &motor_stop_timer));
+}
+
+void MotorRegisterTools() {
+    auto& mcp = McpServer::GetInstance();
+
+    mcp.AddTool("self.motor.forward",
+        "让机器人向前走。speed 是速度 0-255，duration_ms 是持续多少毫秒，时间到自动停。",
+        PropertyList({
+            Property("speed", kPropertyTypeInteger, 150, 0, 255),
+            Property("duration_ms", kPropertyTypeInteger, 1500, 0, 10000),
+        }),
+        [](const PropertyList& p) -> ToolResult {
+            int speed = p["speed"].value<int>();
+            int ms = p["duration_ms"].value<int>();
+            MotorRun(speed, speed, ms);
+            return true;
+        });
+
+    mcp.AddTool("self.motor.backward",
+        "让机器人向后退。speed 是速度 0-255，duration_ms 是持续多少毫秒，时间到自动停。",
+        PropertyList({
+            Property("speed", kPropertyTypeInteger, 150, 0, 255),
+            Property("duration_ms", kPropertyTypeInteger, 1500, 0, 10000),
+        }),
+        [](const PropertyList& p) -> ToolResult {
+            int speed = p["speed"].value<int>();
+            int ms = p["duration_ms"].value<int>();
+            MotorRun(-speed, -speed, ms);
+            return true;
+        });
+
+    mcp.AddTool("self.motor.turn_left",
+        "让机器人原地左转。speed 是速度 0-255，duration_ms 是持续多少毫秒，时间到自动停。",
+        PropertyList({
+            Property("speed", kPropertyTypeInteger, 150, 0, 255),
+            Property("duration_ms", kPropertyTypeInteger, 1000, 0, 10000),
+        }),
+        [](const PropertyList& p) -> ToolResult {
+            int speed = p["speed"].value<int>();
+            int ms = p["duration_ms"].value<int>();
+            MotorRun(-speed, speed, ms);
+            return true;
+        });
+
+    mcp.AddTool("self.motor.turn_right",
+        "让机器人原地右转。speed 是速度 0-255，duration_ms 是持续多少毫秒，时间到自动停。",
+        PropertyList({
+            Property("speed", kPropertyTypeInteger, 150, 0, 255),
+            Property("duration_ms", kPropertyTypeInteger, 1000, 0, 10000),
+        }),
+        [](const PropertyList& p) -> ToolResult {
+            int speed = p["speed"].value<int>();
+            int ms = p["duration_ms"].value<int>();
+            MotorRun(speed, -speed, ms);
+            return true;
+        });
+
+    mcp.AddTool("self.motor.stop",
+        "让机器人立刻停下。用户说停、别动、刹车时调用。",
+        PropertyList(),
+        [](const PropertyList&) -> ToolResult {
+            if (motor_stop_timer != nullptr) {
+                esp_timer_stop(motor_stop_timer);
+            }
+            MotorCoast();
+            return true;
+        });
+}
+
+}  // namespace
+/* ================= 电机控制结束 ================= */
 #define TAG "CompactWifiBoardS3Cam"
 
 class CompactWifiBoardS3Cam : public WifiBoard {
@@ -178,6 +331,8 @@ public:
 #endif
         InitializeButtons();
         InitializeCamera();
+        MotorInit();
+        MotorRegisterTools();
 #ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
         if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
             GetBacklight()->RestoreBrightness();
