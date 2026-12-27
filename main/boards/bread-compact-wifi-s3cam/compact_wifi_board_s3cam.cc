@@ -119,23 +119,12 @@ void MotorRun(int left, int right, int duration_ms) {
     MotorCoast();
 }
 
-// 上电第一件事：把 4 个驱动脚配置成输出并拉低，避免悬空导致电机飞转
-void MotorAllLow() {
-    const gpio_num_t pins[4] = {MOTOR_AIN1, MOTOR_AIN2, MOTOR_BIN1, MOTOR_BIN2};
-    for (int i = 0; i < 4; ++i) {
-        gpio_config_t io = {};
-        io.pin_bit_mask = (1ULL << pins[i]);
-        io.mode = GPIO_MODE_OUTPUT;
-        io.pull_up_en = GPIO_PULLUP_DISABLE;
-        io.pull_down_en = GPIO_PULLDOWN_ENABLE;
-        io.intr_type = GPIO_INTR_DISABLE;
-        gpio_config(&io);
-        gpio_set_level(pins[i], 0);
-    }
-}
-
+// 注意：这里绝对不能用 gpio_config() 预先配置这 4 个脚。
+// ESP-IDF 6.x 下 gpio_config() 会把这几个 GPIO "保留"掉，之后 ledc_channel_config()
+// 再想把这个脚接到 LEDC 输出就会失败（日志报 "GPIO x is not usable, maybe conflict with others"），
+// PWM 根本出不来 —— 之前电机不受控就是这个原因。
+// 正确做法：只用 ledc_channel_config() 一步把脚接上，duty=0 时输出就是低电平。
 void MotorInit() {
-    MotorAllLow();
     ledc_timer_config_t timer_cfg = {};
     timer_cfg.speed_mode = MOTOR_MODE;
     timer_cfg.duty_resolution = MOTOR_RES;
@@ -154,7 +143,12 @@ void MotorInit() {
         ch_cfg.timer_sel = MOTOR_TIMER;
         ch_cfg.duty = 0;
         ch_cfg.hpoint = 0;
-        ESP_ERROR_CHECK(ledc_channel_config(&ch_cfg));
+        esp_err_t err = ledc_channel_config(&ch_cfg);
+        if (err != ESP_OK) {
+            ESP_LOGE("Motor", "LEDC channel %d -> GPIO %d failed: %s", i + 1, pins[i], esp_err_to_name(err));
+        } else {
+            ESP_LOGI("Motor", "LEDC channel %d -> GPIO %d ok, duty 0", i + 1, pins[i]);
+        }
     }
     MotorCoast();
 }
@@ -339,7 +333,7 @@ private:
 public:
     CompactWifiBoardS3Cam() :
         boot_button_(BOOT_BUTTON_GPIO) {
-        MotorInit();  // 先把四个电机脚拉低并配成输出，再初始化其它外设，避免上电飞转
+        MotorInit();  // 最先接管 4 个电机脚（走 LEDC，duty 0 = 低电平），避免上电飞转
 #ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
         InitializeSpi();
         InitializeLcdDisplay();
