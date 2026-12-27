@@ -28,6 +28,11 @@ private:
     camera_fb_t* current_fb_ = nullptr;
     uint8_t* encode_buf_ = nullptr;  // Buffer for JPEG encoding (with optional byte swap)
     size_t encode_buf_size_ = 0;
+    // 惰性初始化：驱动只在真正拍照时才打开，避免摄像头 DMA 常驻占用 PSRAM 带宽
+    camera_config_t config_{};
+    bool inited_ = false;
+    bool EnsureInit();
+    void ReleaseStream();
 
 public:
     Esp32Camera(const camera_config_t& config);
