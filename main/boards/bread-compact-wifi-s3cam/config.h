@@ -92,3 +92,5 @@
 #define LAMP_GPIO GPIO_NUM_NC
 
 #endif // _BOARD_CONFIG_H_
+
+// build trigger
