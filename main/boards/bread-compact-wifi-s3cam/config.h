@@ -89,7 +89,7 @@
 #define MOTOR_BIN2_GPIO GPIO_NUM_48
 
 // 原厂预留的 LAMP_GPIO 与电机 BIN1(GPIO14) 冲突，本板不用
-#define LAMP_GPIO GPIO_NUM_NC
+#define LAMP_GPIO GPIO_NUM_NC  // build trigger: robot eyes ui
 
 #endif // _BOARD_CONFIG_H_
 
