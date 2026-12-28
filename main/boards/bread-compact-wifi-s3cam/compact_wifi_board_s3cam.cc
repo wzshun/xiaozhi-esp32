@@ -72,8 +72,8 @@ void MotorDrive(int left, int right) {
 
     MotorSetDuty(kChLeftFwd,   left  > 0 ?  left  : 0);
     MotorSetDuty(kChLeftBack,  left  < 0 ? -left  : 0);
-    MotorSetDuty(kChRightFwd,  right > 0 ?  right : 0);
-    MotorSetDuty(kChRightBack, right < 0 ? -right : 0);
+    MotorSetDuty(kChRightFwd,  right < 0 ? -right : 0);
+    MotorSetDuty(kChRightBack, right > 0 ?  right : 0);
 }
 
 // 走 duration_ms 毫秒后刹车停住；工具调用会等它停下再返回
