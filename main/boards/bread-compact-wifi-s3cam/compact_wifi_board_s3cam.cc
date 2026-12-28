@@ -35,7 +35,8 @@ constexpr ledc_mode_t      kMotorMode  = LEDC_LOW_SPEED_MODE;
 constexpr ledc_timer_t     kMotorTimer = LEDC_TIMER_1;
 constexpr ledc_timer_bit_t kMotorRes   = LEDC_TIMER_8_BIT;   // 0~255
 constexpr uint32_t         kMotorFreq  = 20000;              // 20kHz，超出人耳可听范围
-constexpr int              kMotorMaxDuty = 100;            // 最高占空比 100/255 ≈ 40%（约2V平均），5V直给太快容易失控
+constexpr int              kMotorMaxDuty = 36;             // 蜗牛模式：最高占空比 36/255，约为原来 100 的 1/3
+constexpr int              kMotorRampStepMs = 20;          // 变速曲线刷新间隔
 
 constexpr ledc_channel_t kChLeftFwd   = LEDC_CHANNEL_1;  // AIN1
 constexpr ledc_channel_t kChLeftBack  = LEDC_CHANNEL_2;  // AIN2
@@ -76,12 +77,39 @@ void MotorDrive(int left, int right) {
     MotorSetDuty(kChRightBack, right > 0 ?  right : 0);
 }
 
-// 走 duration_ms 毫秒后刹车停住；工具调用会等它停下再返回
+// 按比例缩放左右轮速度（用于缓起缓停），四舍五入并保留方向
+void MotorDriveScaled(int left, int right, float factor) {
+    int l = static_cast<int>(left * factor + (left >= 0 ? 0.5f : -0.5f));
+    int r = static_cast<int>(right * factor + (right >= 0 ? 0.5f : -0.5f));
+    MotorDrive(l, r);
+}
+
+// 蜗牛变速行走：开始慢 -> 中间快 -> 结束前慢下来，再刹车停住
 void MotorRun(int left, int right, int duration_ms) {
-    MotorDrive(left, right);
-    if (duration_ms > 0) {
-        vTaskDelay(pdMS_TO_TICKS(duration_ms));
+    if (duration_ms <= 0) {
+        MotorDrive(left, right);
+        return;
     }
+
+    // 前后各用约 30% 时间做平滑加减速，最长 1 秒
+    int ramp_ms = duration_ms * 3 / 10;
+    if (ramp_ms > 1000) ramp_ms = 1000;
+    if (ramp_ms < 50) ramp_ms = 50;
+    if (ramp_ms * 2 > duration_ms) ramp_ms = duration_ms / 2;
+
+    for (int elapsed = 0; elapsed < duration_ms; elapsed += kMotorRampStepMs) {
+        float factor = 1.0f;
+        if (elapsed < ramp_ms) {
+            float u = static_cast<float>(elapsed) / static_cast<float>(ramp_ms);
+            factor = u * u * (3.0f - 2.0f * u);  // smoothstep：从 0 缓慢加速到 1
+        } else if (elapsed > duration_ms - ramp_ms) {
+            float u = static_cast<float>(duration_ms - elapsed) / static_cast<float>(ramp_ms);
+            factor = u * u * (3.0f - 2.0f * u);  // smoothstep：从 1 缓慢减速到 0
+        }
+        MotorDriveScaled(left, right, factor);
+        vTaskDelay(pdMS_TO_TICKS(kMotorRampStepMs));
+    }
+
     MotorBrake();
     vTaskDelay(pdMS_TO_TICKS(100));
     MotorCoast();
@@ -124,7 +152,7 @@ void MotorRegisterTools() {
     auto& mcp = McpServer::GetInstance();
 
     mcp.AddTool("self.motor.forward",
-        "让机器人向前走。speed 是速度 0-255，duration_ms 是走多少毫秒，时间到自动停。",
+        "让机器人慢速向前走（已限制为蜗牛速度，起步和停车会自动缓起缓停）。speed 是速度 0-120，duration_ms 是走多少毫秒，时间到自动停。",
         PropertyList({
             Property("speed", kPropertyTypeInteger, 80, 0, 120),
             Property("duration_ms", kPropertyTypeInteger, 1500, 0, 10000),
@@ -137,7 +165,7 @@ void MotorRegisterTools() {
         });
 
     mcp.AddTool("self.motor.backward",
-        "让机器人向后退。speed 是速度 0-255，duration_ms 是退多少毫秒，时间到自动停。",
+        "让机器人慢速向后退（已限制为蜗牛速度，起步和停车会自动缓起缓停）。speed 是速度 0-120，duration_ms 是退多少毫秒，时间到自动停。",
         PropertyList({
             Property("speed", kPropertyTypeInteger, 80, 0, 120),
             Property("duration_ms", kPropertyTypeInteger, 1500, 0, 10000),
@@ -150,7 +178,7 @@ void MotorRegisterTools() {
         });
 
     mcp.AddTool("self.motor.turn_left",
-        "让机器人原地左转。speed 是速度 0-255，duration_ms 是转多少毫秒，时间到自动停。",
+        "让机器人慢速原地左转（已限制为蜗牛速度，起步和停车会自动缓起缓停）。speed 是速度 0-120，duration_ms 是转多少毫秒，时间到自动停。",
         PropertyList({
             Property("speed", kPropertyTypeInteger, 80, 0, 120),
             Property("duration_ms", kPropertyTypeInteger, 800, 0, 10000),
@@ -163,7 +191,7 @@ void MotorRegisterTools() {
         });
 
     mcp.AddTool("self.motor.turn_right",
-        "让机器人原地右转。speed 是速度 0-255，duration_ms 是转多少毫秒，时间到自动停。",
+        "让机器人慢速原地右转（已限制为蜗牛速度，起步和停车会自动缓起缓停）。speed 是速度 0-120，duration_ms 是转多少毫秒，时间到自动停。",
         PropertyList({
             Property("speed", kPropertyTypeInteger, 80, 0, 120),
             Property("duration_ms", kPropertyTypeInteger, 800, 0, 10000),
