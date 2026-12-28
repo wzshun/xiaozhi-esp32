@@ -54,8 +54,8 @@
 #define CAMERA_PIN_SIOD GPIO_NUM_4
 #define CAMERA_PIN_PWDN GPIO_NUM_NC
 #define CAMERA_PIN_RESET GPIO_NUM_NC
-// OV3660 用 10MHz XCLK：够出 QVGA 画面，发热和电源冲击更小
-#define XCLK_FREQ_HZ 10000000
+// OV3660 恢复上游标准 20MHz XCLK
+#define XCLK_FREQ_HZ 20000000
 
 // ------------------------- 屏幕：ST7735 128x160 (SPI) -------------------------
 #define DISPLAY_BACKLIGHT_PIN GPIO_NUM_38
