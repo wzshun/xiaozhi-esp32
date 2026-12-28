@@ -384,7 +384,7 @@ bool LcdDisplay::Lock(int timeout_ms) { return lvgl_port_lock(timeout_ms); }
 
 void LcdDisplay::Unlock() { lvgl_port_unlock(); }
 
-void LcdDisplay::ShowEmotion() {
+void LcdDisplay::ShowEmotion() { if (eye_left_ != nullptr || eye_right_ != nullptr) { if (emoji_label_ != nullptr) lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN); if (emoji_image_ != nullptr) lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN); lv_obj_remove_flag(eye_left_, LV_OBJ_FLAG_HIDDEN); lv_obj_remove_flag(eye_right_, LV_OBJ_FLAG_HIDDEN); return; }
     // Message cleanup must restore the selected renderer, not the boot logo.
     if (emoji_label_ != nullptr) {
         if (emotion_uses_image_) {
@@ -932,11 +932,11 @@ void LcdDisplay::SetupUI() {
 
     /* Bottom layer: emoji_box_ - centered display */
     emoji_box_ = lv_obj_create(screen);
-    lv_obj_set_size(emoji_box_, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_size(emoji_box_, LV_HOR_RES, LV_VER_RES); lv_obj_set_pos(emoji_box_, 0, 0); lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_SCROLLABLE); lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_bg_opa(emoji_box_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_pad_all(emoji_box_, 0, 0);
     lv_obj_set_style_border_width(emoji_box_, 0, 0);
-    lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_align(emoji_box_, LV_ALIGN_TOP_LEFT, 0, 0);
 
     emoji_label_ = lv_label_create(emoji_box_);
     lv_obj_set_style_text_font(emoji_label_, large_icon_font, 0);
@@ -944,7 +944,7 @@ void LcdDisplay::SetupUI() {
     lv_label_set_text(emoji_label_, MATERIAL_SYMBOLS_ROBOT_2);
 
     emoji_image_ = lv_img_create(emoji_box_);
-    lv_obj_center(emoji_image_);
+    lv_obj_center(emoji_image_); lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN); for (int i = 0; i < 2; ++i) { lv_obj_t* eye = lv_obj_create(emoji_box_); lv_obj_remove_style_all(eye); lv_obj_set_size(eye, 26, 30); lv_obj_set_style_radius(eye, 13, 0); lv_obj_set_style_bg_opa(eye, LV_OPA_COVER, 0); lv_obj_set_style_bg_color(eye, lvgl_theme->text_color(), 0); lv_obj_remove_flag(eye, LV_OBJ_FLAG_SCROLLABLE); lv_obj_remove_flag(eye, LV_OBJ_FLAG_CLICKABLE); lv_obj_align(eye, i == 0 ? LV_ALIGN_TOP_LEFT : LV_ALIGN_TOP_RIGHT, i == 0 ? 12 : -12, 34); if (i == 0) { eye_left_ = eye; } else { eye_right_ = eye; } }
     lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
 
     /* Middle layer: preview_image_ - centered display */
