@@ -35,6 +35,7 @@ constexpr ledc_mode_t      kMotorMode  = LEDC_LOW_SPEED_MODE;
 constexpr ledc_timer_t     kMotorTimer = LEDC_TIMER_1;
 constexpr ledc_timer_bit_t kMotorRes   = LEDC_TIMER_8_BIT;   // 0~255
 constexpr uint32_t         kMotorFreq  = 20000;              // 20kHz，超出人耳可听范围
+constexpr int              kMotorMaxDuty = 100;            // 最高占空比 100/255 ≈ 40%（约2V平均），5V直给太快容易失控
 
 constexpr ledc_channel_t kChLeftFwd   = LEDC_CHANNEL_1;  // AIN1
 constexpr ledc_channel_t kChLeftBack  = LEDC_CHANNEL_2;  // AIN2
@@ -64,10 +65,10 @@ void MotorBrake() {
 
 // left / right 取值 -255~255，正数前进、负数后退
 void MotorDrive(int left, int right) {
-    if (left > 255) left = 255;
-    if (left < -255) left = -255;
-    if (right > 255) right = 255;
-    if (right < -255) right = -255;
+    if (left > kMotorMaxDuty) left = kMotorMaxDuty;
+    if (left < -kMotorMaxDuty) left = -kMotorMaxDuty;
+    if (right > kMotorMaxDuty) right = kMotorMaxDuty;
+    if (right < -kMotorMaxDuty) right = -kMotorMaxDuty;
 
     MotorSetDuty(kChLeftFwd,   left  > 0 ?  left  : 0);
     MotorSetDuty(kChLeftBack,  left  < 0 ? -left  : 0);
@@ -125,7 +126,7 @@ void MotorRegisterTools() {
     mcp.AddTool("self.motor.forward",
         "让机器人向前走。speed 是速度 0-255，duration_ms 是走多少毫秒，时间到自动停。",
         PropertyList({
-            Property("speed", kPropertyTypeInteger, 150, 0, 255),
+            Property("speed", kPropertyTypeInteger, 80, 0, 120),
             Property("duration_ms", kPropertyTypeInteger, 1500, 0, 10000),
         }),
         [](const PropertyList& p) -> ToolResult {
@@ -138,7 +139,7 @@ void MotorRegisterTools() {
     mcp.AddTool("self.motor.backward",
         "让机器人向后退。speed 是速度 0-255，duration_ms 是退多少毫秒，时间到自动停。",
         PropertyList({
-            Property("speed", kPropertyTypeInteger, 150, 0, 255),
+            Property("speed", kPropertyTypeInteger, 80, 0, 120),
             Property("duration_ms", kPropertyTypeInteger, 1500, 0, 10000),
         }),
         [](const PropertyList& p) -> ToolResult {
@@ -151,7 +152,7 @@ void MotorRegisterTools() {
     mcp.AddTool("self.motor.turn_left",
         "让机器人原地左转。speed 是速度 0-255，duration_ms 是转多少毫秒，时间到自动停。",
         PropertyList({
-            Property("speed", kPropertyTypeInteger, 150, 0, 255),
+            Property("speed", kPropertyTypeInteger, 80, 0, 120),
             Property("duration_ms", kPropertyTypeInteger, 800, 0, 10000),
         }),
         [](const PropertyList& p) -> ToolResult {
@@ -164,7 +165,7 @@ void MotorRegisterTools() {
     mcp.AddTool("self.motor.turn_right",
         "让机器人原地右转。speed 是速度 0-255，duration_ms 是转多少毫秒，时间到自动停。",
         PropertyList({
-            Property("speed", kPropertyTypeInteger, 150, 0, 255),
+            Property("speed", kPropertyTypeInteger, 80, 0, 120),
             Property("duration_ms", kPropertyTypeInteger, 800, 0, 10000),
         }),
         [](const PropertyList& p) -> ToolResult {
