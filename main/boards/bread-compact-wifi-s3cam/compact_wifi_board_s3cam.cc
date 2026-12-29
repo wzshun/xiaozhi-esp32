@@ -35,7 +35,7 @@ constexpr ledc_mode_t      kMotorMode  = LEDC_LOW_SPEED_MODE;
 constexpr ledc_timer_t     kMotorTimer = LEDC_TIMER_1;
 constexpr ledc_timer_bit_t kMotorRes   = LEDC_TIMER_8_BIT;   // 0~255
 constexpr uint32_t         kMotorFreq  = 20000;              // 20kHz，超出人耳可听范围
-constexpr int              kMotorMaxDuty = 48;             // 慢速模式：最高占空比 48/255，兼顾蜗牛速度和带载扭矩
+constexpr int              kMotorMaxDuty = 100;            // 最高占空比 100/255，提高带载转速；默认语音速度 80
 constexpr int              kMotorRampStepMs = 20;          // 变速曲线刷新间隔
 constexpr int              kSteerDuty = 140;               // 转向电机占空比：够打方向又不至于猛冲
 constexpr int              kSteerMaxHoldMs = 1000;         // 转向最多持续堵转时间，保护转向电机
@@ -80,7 +80,7 @@ void SteerSet(int dir) {
     MotorSetDuty(kChSteerRight, dir > 0 ? kSteerDuty : 0);
 }
 
-// 后轮驱动：speed 取值 -255~255，正数前进、负数后退，统一限制到慢速占空比
+// 后轮驱动：speed 取值 -255~255，正数前进、负数后退，统一限制到最高占空比
 void DriveSetSpeed(int speed) {
     if (speed > kMotorMaxDuty) speed = kMotorMaxDuty;
     if (speed < -kMotorMaxDuty) speed = -kMotorMaxDuty;
@@ -198,7 +198,7 @@ void MotorRegisterTools() {
     auto& mcp = McpServer::GetInstance();
 
     mcp.AddTool("self.motor.forward",
-        "让机器人慢速向前走（已限制为慢速，起步和停车会自动缓起缓停，前轮自动回正）。speed 是速度 0-120，duration_ms 是走多少毫秒，时间到自动停。",
+        "让机器人向前走（已限制为慢速，起步和停车会自动缓起缓停，前轮自动回正）。speed 是速度 0-120，duration_ms 是走多少毫秒，时间到自动停。",
         PropertyList({
             Property("speed", kPropertyTypeInteger, 80, 0, 120),
             Property("duration_ms", kPropertyTypeInteger, 1500, 0, 10000),
@@ -211,7 +211,7 @@ void MotorRegisterTools() {
         });
 
     mcp.AddTool("self.motor.backward",
-        "让机器人慢速向后退（已限制为慢速，起步和停车会自动缓起缓停，前轮自动回正）。speed 是速度 0-120，duration_ms 是退多少毫秒，时间到自动停。",
+        "让机器人向后退（已限制为慢速，起步和停车会自动缓起缓停，前轮自动回正）。speed 是速度 0-120，duration_ms 是退多少毫秒，时间到自动停。",
         PropertyList({
             Property("speed", kPropertyTypeInteger, 80, 0, 120),
             Property("duration_ms", kPropertyTypeInteger, 1500, 0, 10000),
@@ -224,7 +224,7 @@ void MotorRegisterTools() {
         });
 
     mcp.AddTool("self.motor.turn_left",
-        "让机器人像汽车一样向左转弯（不是原地转）：前轮向左打，同时后轮慢速前进，转完前轮自动回正。speed 是前进速度 0-120，duration_ms 是转弯持续多少毫秒，建议 400-1000。",
+        "让机器人像汽车一样向左转弯（不是原地转）：前轮向左打，同时后轮前进，转完前轮自动回正。speed 是前进速度 0-120，duration_ms 是转弯持续多少毫秒，建议 400-1000。",
         PropertyList({
             Property("speed", kPropertyTypeInteger, 80, 0, 120),
             Property("duration_ms", kPropertyTypeInteger, 700, 100, 3000),
@@ -237,7 +237,7 @@ void MotorRegisterTools() {
         });
 
     mcp.AddTool("self.motor.turn_right",
-        "让机器人像汽车一样向右转弯（不是原地转）：前轮向右打，同时后轮慢速前进，转完前轮自动回正。speed 是前进速度 0-120，duration_ms 是转弯持续多少毫秒，建议 400-1000。",
+        "让机器人像汽车一样向右转弯（不是原地转）：前轮向右打，同时后轮前进，转完前轮自动回正。speed 是前进速度 0-120，duration_ms 是转弯持续多少毫秒，建议 400-1000。",
         PropertyList({
             Property("speed", kPropertyTypeInteger, 80, 0, 120),
             Property("duration_ms", kPropertyTypeInteger, 700, 100, 3000),
