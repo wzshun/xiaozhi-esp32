@@ -23,9 +23,9 @@
 #define TAG "CompactWifiBoardS3Cam"
 
 // ============================================================================
-// 电机控制（DRV8833 双路 H 桥：A 路后轮驱动，B 路前轮转向电机）
-//   AIN1=GPIO3  AIN2=GPIO46   AOUT1/AOUT2 -> 后轮驱动电机（一个电机带双轮）
-//   BIN1=GPIO14 BIN2=GPIO48   BOUT1/BOUT2 -> 前轮转向电机（两线，靠回位弹簧自动回正）
+// 电机控制（DRV8833 双路 H 桥，两轮差速）
+//   AIN1=GPIO3  AIN2=GPIO46   左轮
+//   BIN1=GPIO14 BIN2=GPIO48   右轮
 //   每路输入一根 PWM：一根给占空比，另一根拉低 -> 正转；反过来 -> 反转
 // ============================================================================
 namespace {
@@ -35,87 +35,69 @@ constexpr ledc_mode_t      kMotorMode  = LEDC_LOW_SPEED_MODE;
 constexpr ledc_timer_t     kMotorTimer = LEDC_TIMER_1;
 constexpr ledc_timer_bit_t kMotorRes   = LEDC_TIMER_8_BIT;   // 0~255
 constexpr uint32_t         kMotorFreq  = 20000;              // 20kHz，超出人耳可听范围
-constexpr int              kMotorMaxDuty = 100;            // 最高占空比 100/255，提高带载转速；默认语音速度 80
+constexpr int              kMotorMaxDuty = 50;             // 最高占空比 50/255，双电机差速驱动，慢速但能带得动
 constexpr int              kMotorRampStepMs = 20;          // 变速曲线刷新间隔
-constexpr int              kSteerDuty = 140;               // 转向电机占空比：够打方向又不至于猛冲
-constexpr int              kSteerMaxHoldMs = 1000;         // 转向最多持续堵转时间，保护转向电机
-constexpr bool             kSteerInvert = false;           // 若左右转反了，把这里改成 true（或对调 BOUT1/BOUT2）
 
-constexpr ledc_channel_t kChDriveFwd  = LEDC_CHANNEL_1;  // AIN1
-constexpr ledc_channel_t kChDriveBack = LEDC_CHANNEL_2;  // AIN2
-constexpr ledc_channel_t kChSteerLeft = LEDC_CHANNEL_3;  // BIN1
-constexpr ledc_channel_t kChSteerRight = LEDC_CHANNEL_4;  // BIN2
+constexpr ledc_channel_t kChLeftFwd   = LEDC_CHANNEL_1;  // AIN1
+constexpr ledc_channel_t kChLeftBack  = LEDC_CHANNEL_2;  // AIN2
+constexpr ledc_channel_t kChRightFwd  = LEDC_CHANNEL_3;  // BIN1
+constexpr ledc_channel_t kChRightBack = LEDC_CHANNEL_4;  // BIN2
 
 void MotorSetDuty(ledc_channel_t ch, int duty) {
     ledc_set_duty(kMotorMode, ch, duty);
     ledc_update_duty(kMotorMode, ch);
 }
 
-// 驱动电机滑行：两端断开，车靠惯性滑行
-void DriveCoast() {
-    MotorSetDuty(kChDriveFwd, 0);
-    MotorSetDuty(kChDriveBack, 0);
+// 滑行：四路全 0，电机两端断开，轮子靠惯性转
+void MotorCoast() {
+    MotorSetDuty(kChLeftFwd, 0);
+    MotorSetDuty(kChLeftBack, 0);
+    MotorSetDuty(kChRightFwd, 0);
+    MotorSetDuty(kChRightBack, 0);
 }
 
-// 驱动电机刹车：两个输入同时给满，绕组短接
-void DriveBrake() {
-    MotorSetDuty(kChDriveFwd, 255);
-    MotorSetDuty(kChDriveBack, 255);
+// 刹车：同一路两个输入同时给满，绕组短接，立刻停住
+void MotorBrake() {
+    MotorSetDuty(kChLeftFwd, 255);
+    MotorSetDuty(kChLeftBack, 255);
+    MotorSetDuty(kChRightFwd, 255);
+    MotorSetDuty(kChRightBack, 255);
 }
 
-// 转向电机断电：回位弹簧把前轮拉回正中
-void SteerCoast() {
-    MotorSetDuty(kChSteerLeft, 0);
-    MotorSetDuty(kChSteerRight, 0);
+// left / right 取值 -255~255，正数前进、负数后退
+void MotorDrive(int left, int right) {
+    if (left > kMotorMaxDuty) left = kMotorMaxDuty;
+    if (left < -kMotorMaxDuty) left = -kMotorMaxDuty;
+    if (right > kMotorMaxDuty) right = kMotorMaxDuty;
+    if (right < -kMotorMaxDuty) right = -kMotorMaxDuty;
+
+    MotorSetDuty(kChLeftFwd,   left  > 0 ?  left  : 0);
+    MotorSetDuty(kChLeftBack,  left  < 0 ? -left  : 0);
+    MotorSetDuty(kChRightFwd,  right < 0 ? -right : 0);
+    MotorSetDuty(kChRightBack, right > 0 ?  right : 0);
 }
 
-// dir: -1 左转，+1 右转
-void SteerSet(int dir) {
-    if (dir == 0) {
-        SteerCoast();
+// 按比例缩放左右轮速度（用于缓起缓停），四舍五入并保留方向
+void MotorDriveScaled(int left, int right, float factor) {
+    int l = static_cast<int>(left * factor + (left >= 0 ? 0.5f : -0.5f));
+    int r = static_cast<int>(right * factor + (right >= 0 ? 0.5f : -0.5f));
+    MotorDrive(l, r);
+}
+
+// 慢速变速行走：开始慢 -> 中间快 -> 结束前慢下来，再刹车停住
+void MotorRun(int left, int right, int duration_ms) {
+    if (duration_ms <= 0) {
+        MotorDrive(left, right);
         return;
     }
-    if (kSteerInvert) dir = -dir;
-    MotorSetDuty(kChSteerLeft,  dir < 0 ? kSteerDuty : 0);
-    MotorSetDuty(kChSteerRight, dir > 0 ? kSteerDuty : 0);
-}
 
-// 后轮驱动：speed 取值 -255~255，正数前进、负数后退，统一限制到最高占空比
-void DriveSetSpeed(int speed) {
-    if (speed > kMotorMaxDuty) speed = kMotorMaxDuty;
-    if (speed < -kMotorMaxDuty) speed = -kMotorMaxDuty;
-
-    MotorSetDuty(kChDriveFwd,  speed > 0 ?  speed : 0);
-    MotorSetDuty(kChDriveBack, speed < 0 ? -speed : 0);
-}
-
-// 按比例缩放速度（用于缓起缓停），四舍五入并保留方向
-void DriveSetSpeedScaled(int speed, float factor) {
-    int s = static_cast<int>(speed * factor + (speed >= 0 ? 0.5f : -0.5f));
-    DriveSetSpeed(s);
-}
-
-// 计算平滑加减速时长：前后各约 30% 时间，最长 1 秒、最短 50ms
-int MotorRampMs(int duration_ms) {
+    // 前后各用约 30% 时间做平滑加减速，最长 1 秒
     int ramp_ms = duration_ms * 3 / 10;
     if (ramp_ms > 1000) ramp_ms = 1000;
     if (ramp_ms < 50) ramp_ms = 50;
     if (ramp_ms * 2 > duration_ms) ramp_ms = duration_ms / 2;
-    return ramp_ms;
-}
-
-// 慢速变速行走：开始慢 -> 中间快 -> 结束前慢下来（不负责刹车，由调用者收尾）
-void DriveRamp(int speed, int duration_ms, int steer_dir = 0) {
-    int ramp_ms = MotorRampMs(duration_ms);
-    int steer_hold_ms = duration_ms < kSteerMaxHoldMs ? duration_ms : kSteerMaxHoldMs;
-    bool steer_active = steer_dir != 0;
-    if (steer_active) SteerSet(steer_dir);
 
     for (int elapsed = 0; elapsed < duration_ms; elapsed += kMotorRampStepMs) {
-        if (steer_active && elapsed >= steer_hold_ms) {
-            SteerCoast();  // 松开转向，前轮回正，避免长时间堵转
-            steer_active = false;
-        }
         float factor = 1.0f;
         if (elapsed < ramp_ms) {
             float u = static_cast<float>(elapsed) / static_cast<float>(ramp_ms);
@@ -124,40 +106,13 @@ void DriveRamp(int speed, int duration_ms, int steer_dir = 0) {
             float u = static_cast<float>(duration_ms - elapsed) / static_cast<float>(ramp_ms);
             factor = u * u * (3.0f - 2.0f * u);  // smoothstep：从 1 缓慢减速到 0
         }
-        DriveSetSpeedScaled(speed, factor);
+        MotorDriveScaled(left, right, factor);
         vTaskDelay(pdMS_TO_TICKS(kMotorRampStepMs));
     }
 
-    if (steer_active) SteerCoast();
-}
-
-// 纯前进/后退：缓起缓停，时间到自动刹车
-void DriveRun(int speed, int duration_ms) {
-    if (duration_ms <= 0) {
-        DriveSetSpeed(speed);
-        return;
-    }
-    DriveRamp(speed, duration_ms);
-    DriveBrake();
+    MotorBrake();
     vTaskDelay(pdMS_TO_TICKS(100));
-    DriveCoast();
-}
-
-// 像汽车一样转弯：前轮打方向 + 后轮前进，结束后前轮松开自动回正
-void TurnRun(int steer_dir, int speed, int duration_ms) {
-    if (duration_ms <= 0) duration_ms = 800;
-    DriveRamp(speed, duration_ms, steer_dir);
-    DriveBrake();
-    vTaskDelay(pdMS_TO_TICKS(100));
-    DriveCoast();
-}
-
-// 统一刹车：后轮刹住，前轮松开回正
-void MotorStop() {
-    DriveBrake();
-    SteerCoast();
-    vTaskDelay(pdMS_TO_TICKS(100));
-    DriveCoast();
+    MotorCoast();
 }
 
 // 初始化：只需 ledc_timer_config + ledc_channel_config。
@@ -190,15 +145,14 @@ void MotorInit() {
             ESP_LOGI(TAG, "Motor: LEDC channel %d -> GPIO %d ok, duty 0", i + 1, pins[i]);
         }
     }
-    DriveCoast();
-    SteerCoast();
+    MotorCoast();
 }
 
 void MotorRegisterTools() {
     auto& mcp = McpServer::GetInstance();
 
     mcp.AddTool("self.motor.forward",
-        "让机器人向前走（已限制为慢速，起步和停车会自动缓起缓停，前轮自动回正）。speed 是速度 0-120，duration_ms 是走多少毫秒，时间到自动停。",
+        "让机器人慢速向前走（已限制为慢速，起步和停车会自动缓起缓停）。speed 是速度 0-120，duration_ms 是走多少毫秒，时间到自动停。",
         PropertyList({
             Property("speed", kPropertyTypeInteger, 80, 0, 120),
             Property("duration_ms", kPropertyTypeInteger, 1500, 0, 10000),
@@ -206,12 +160,12 @@ void MotorRegisterTools() {
         [](const PropertyList& p) -> ToolResult {
             int speed = p["speed"].value<int>();
             int ms = p["duration_ms"].value<int>();
-            DriveRun(speed, ms);
+            MotorRun(speed, speed, ms);
             return true;
         });
 
     mcp.AddTool("self.motor.backward",
-        "让机器人向后退（已限制为慢速，起步和停车会自动缓起缓停，前轮自动回正）。speed 是速度 0-120，duration_ms 是退多少毫秒，时间到自动停。",
+        "让机器人慢速向后退（已限制为慢速，起步和停车会自动缓起缓停）。speed 是速度 0-120，duration_ms 是退多少毫秒，时间到自动停。",
         PropertyList({
             Property("speed", kPropertyTypeInteger, 80, 0, 120),
             Property("duration_ms", kPropertyTypeInteger, 1500, 0, 10000),
@@ -219,41 +173,43 @@ void MotorRegisterTools() {
         [](const PropertyList& p) -> ToolResult {
             int speed = p["speed"].value<int>();
             int ms = p["duration_ms"].value<int>();
-            DriveRun(-speed, ms);
+            MotorRun(-speed, -speed, ms);
             return true;
         });
 
     mcp.AddTool("self.motor.turn_left",
-        "让机器人像汽车一样向左转弯（不是原地转）：前轮向左打，同时后轮前进，转完前轮自动回正。speed 是前进速度 0-120，duration_ms 是转弯持续多少毫秒，建议 400-1000。",
+        "让机器人慢速原地左转（已限制为慢速，起步和停车会自动缓起缓停）。speed 是速度 0-120，duration_ms 是转多少毫秒，时间到自动停。",
         PropertyList({
             Property("speed", kPropertyTypeInteger, 80, 0, 120),
-            Property("duration_ms", kPropertyTypeInteger, 700, 100, 3000),
+            Property("duration_ms", kPropertyTypeInteger, 800, 0, 10000),
         }),
         [](const PropertyList& p) -> ToolResult {
             int speed = p["speed"].value<int>();
             int ms = p["duration_ms"].value<int>();
-            TurnRun(-1, speed, ms);
+            MotorRun(-speed, speed, ms);
             return true;
         });
 
     mcp.AddTool("self.motor.turn_right",
-        "让机器人像汽车一样向右转弯（不是原地转）：前轮向右打，同时后轮前进，转完前轮自动回正。speed 是前进速度 0-120，duration_ms 是转弯持续多少毫秒，建议 400-1000。",
+        "让机器人慢速原地右转（已限制为慢速，起步和停车会自动缓起缓停）。speed 是速度 0-120，duration_ms 是转多少毫秒，时间到自动停。",
         PropertyList({
             Property("speed", kPropertyTypeInteger, 80, 0, 120),
-            Property("duration_ms", kPropertyTypeInteger, 700, 100, 3000),
+            Property("duration_ms", kPropertyTypeInteger, 800, 0, 10000),
         }),
         [](const PropertyList& p) -> ToolResult {
             int speed = p["speed"].value<int>();
             int ms = p["duration_ms"].value<int>();
-            TurnRun(1, speed, ms);
+            MotorRun(speed, -speed, ms);
             return true;
         });
 
     mcp.AddTool("self.motor.stop",
-        "让机器人立刻停下，前轮松开自动回正。用户说停、别动、刹车时调用。",
+        "让机器人立刻停下。用户说停、别动、刹车时调用。",
         PropertyList(),
         [](const PropertyList&) -> ToolResult {
-            MotorStop();
+            MotorBrake();
+            vTaskDelay(pdMS_TO_TICKS(100));
+            MotorCoast();
             return true;
         });
 }
