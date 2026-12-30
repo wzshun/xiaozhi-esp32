@@ -35,7 +35,7 @@ constexpr ledc_mode_t      kMotorMode  = LEDC_LOW_SPEED_MODE;
 constexpr ledc_timer_t     kMotorTimer = LEDC_TIMER_1;
 constexpr ledc_timer_bit_t kMotorRes   = LEDC_TIMER_8_BIT;   // 0~255
 constexpr uint32_t         kMotorFreq  = 20000;              // 20kHz，超出人耳可听范围
-constexpr int              kMotorMaxDuty = 50;             // 最高占空比 50/255，双电机差速驱动，慢速但能带得动
+constexpr int              kMotorMaxDuty = 70;             // 最高占空比 70/255，双电机差速驱动
 constexpr int              kMotorRampStepMs = 20;          // 变速曲线刷新间隔
 
 constexpr ledc_channel_t kChLeftFwd   = LEDC_CHANNEL_1;  // AIN1
@@ -70,6 +70,10 @@ void MotorDrive(int left, int right) {
     if (left < -kMotorMaxDuty) left = -kMotorMaxDuty;
     if (right > kMotorMaxDuty) right = kMotorMaxDuty;
     if (right < -kMotorMaxDuty) right = -kMotorMaxDuty;
+
+    // 实车接线后两个电机的正反转方向与软件定义相反，这里统一取反校正
+    left = -left;
+    right = -right;
 
     MotorSetDuty(kChLeftFwd,   left  > 0 ?  left  : 0);
     MotorSetDuty(kChLeftBack,  left  < 0 ? -left  : 0);
