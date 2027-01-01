@@ -21,6 +21,7 @@
 #include <freertos/task.h>
 
 #include <atomic>
+#include <mutex>
 
 #define TAG "CompactWifiBoardS3Cam"
 
@@ -156,27 +157,35 @@ void MotorInit() {
 
 
 // ============================================================================
-// 定时叫醒任务（固件本地计时，不依赖大模型循环）
-//   语音让大模型调用 self.wake_guard.start(minutes, interval_seconds) 后，
-//   后台任务按间隔抓拍一张照片，先用现有视觉接口判断床上的人有没有起床，
-//   再把观察结果和叫醒要求发给服务端大模型，由大模型生成一句新的叫醒话术并 TTS 播放。
+// 万能定时监控任务（固件本地计时，不依赖大模型循环）
+//   用户说“每分钟拍照看看 XX / 盯着 XX 记录状态并告诉我 / 叫他们起床”时，
+//   大模型调用 self.monitor.start(task, interval_seconds, duration_minutes)：
+//   固件每分钟抓拍一张照片 -> 现有视觉接口根据 task 判断当前状态 ->
+//   把状态记录到内存历史，并让服务端大模型按 task 生成对应的口语回应 TTS 播放。
+//   duration_minutes=0 表示一直执行，直到用户说停止或设备重启。
 // ============================================================================
-std::atomic<bool> g_wake_guard_active{false};
-std::atomic<bool> g_wake_guard_stop{false};
-int g_wake_guard_interval_ms = 60000;
+std::atomic<bool> g_monitor_active{false};
+std::atomic<bool> g_monitor_stop{false};
+std::atomic<int> g_monitor_rounds_done{0};
+int g_monitor_interval_ms = 60000;
+std::mutex g_monitor_mutex;
+std::string g_monitor_task_text;
+std::string g_monitor_last_observed;
+std::string g_monitor_history;
+constexpr size_t kMonitorHistoryMax = 600;
 
-bool WakeGuardDelay(int duration_ms) {
-    while (duration_ms > 0 && !g_wake_guard_stop.load()) {
+bool MonitorDelay(int duration_ms) {
+    while (duration_ms > 0 && !g_monitor_stop.load()) {
         int step = duration_ms > 200 ? 200 : duration_ms;
         vTaskDelay(pdMS_TO_TICKS(step));
         duration_ms -= step;
     }
-    return !g_wake_guard_stop.load();
+    return !g_monitor_stop.load();
 }
 
-bool WakeGuardWaitForIdle(int timeout_ms) {
+bool MonitorWaitForIdle(int timeout_ms) {
     int waited = 0;
-    while (waited < timeout_ms && !g_wake_guard_stop.load()) {
+    while (waited < timeout_ms && !g_monitor_stop.load()) {
         if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
             return true;
         }
@@ -186,9 +195,9 @@ bool WakeGuardWaitForIdle(int timeout_ms) {
     return false;
 }
 
-std::string WakeGuardCleanText(const std::string& input, size_t max_bytes) {
+std::string MonitorCleanText(const std::string& input, size_t max_bytes) {
     std::string out;
-    out.reserve(max_bytes < input.size() ? max_bytes : input.size());
+    out.reserve(input.size());
     for (unsigned char c : input) {
         if (c == '"' || c == '\\') {
             continue;
@@ -198,87 +207,162 @@ std::string WakeGuardCleanText(const std::string& input, size_t max_bytes) {
             continue;
         }
         out.push_back(static_cast<char>(c));
-        if (out.size() >= max_bytes) {
-            break;
+    }
+    if (out.size() > max_bytes) {
+        out.resize(max_bytes);
+        // 避免截断在多字节 UTF-8 汉字中间，去掉末尾不完整的续字节/首字节
+        while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) {
+            out.pop_back();
+        }
+        if (!out.empty() && (static_cast<unsigned char>(out.back()) & 0x80) != 0) {
+            out.pop_back();
         }
     }
     return out;
 }
 
-void WakeGuardTask(void* arg) {
-    int rounds = reinterpret_cast<intptr_t>(arg);
-    const int interval_ms = g_wake_guard_interval_ms;
+void MonitorAppendHistory(int round, const std::string& observed) {
+    std::lock_guard<std::mutex> lock(g_monitor_mutex);
+    std::string entry = "第" + std::to_string(round) + "次：" + observed + "\n";
+    g_monitor_history += entry;
+    if (g_monitor_history.size() > kMonitorHistoryMax) {
+        g_monitor_history.erase(0, g_monitor_history.size() - kMonitorHistoryMax);
+    }
+    g_monitor_last_observed = observed;
+}
 
-    for (int round = 1; round <= rounds && !g_wake_guard_stop.load(); ++round) {
-        if (!WakeGuardDelay(interval_ms)) {
+void MonitorTask(void* arg) {
+    int total_rounds = reinterpret_cast<intptr_t>(arg);  // -1 表示一直执行
+    const int interval_ms = g_monitor_interval_ms;
+    std::string task_text;
+    {
+        std::lock_guard<std::mutex> lock(g_monitor_mutex);
+        task_text = g_monitor_task_text;
+    }
+
+    int round = 0;
+    while (!g_monitor_stop.load()) {
+        ++round;
+        if (!MonitorDelay(interval_ms)) {
             break;
         }
-        if (!WakeGuardWaitForIdle(10000)) {
-            ESP_LOGW(TAG, "WakeGuard round %d/%d skipped: device busy", round, rounds);
+        if (!MonitorWaitForIdle(10000)) {
+            ESP_LOGW(TAG, "Monitor round %d skipped: device busy", round);
+            if (total_rounds > 0 && round >= total_rounds) break;
             continue;
+        }
+
+        std::string previous;
+        {
+            std::lock_guard<std::mutex> lock(g_monitor_mutex);
+            previous = g_monitor_last_observed;
         }
 
         std::string observed;
         auto camera = Board::GetInstance().GetCamera();
         if (camera != nullptr && camera->Capture()) {
-            auto result = camera->Explain(
-                "请简要描述照片里床上的人现在是否还在睡觉、是否已经起床，只回答你实际看到的画面状态，不要猜。");
+            std::string question = "请根据这张照片回答下面的监控问题：" + task_text +
+                                   "。只用简短中文描述你实际看到的状态和变化，不要猜、不要编造。";
+            auto result = camera->Explain(MonitorCleanText(question, 500));
             if (result) {
-                observed = WakeGuardCleanText(*result, 320);
-                ESP_LOGI(TAG, "WakeGuard round %d/%d photo: %s", round, rounds, observed.c_str());
+                observed = MonitorCleanText(*result, 360);
+                ESP_LOGI(TAG, "Monitor round %d photo: %s", round, observed.c_str());
             } else {
-                ESP_LOGW(TAG, "WakeGuard round %d/%d photo analysis failed: %s",
-                         round, rounds, result.error().c_str());
+                ESP_LOGW(TAG, "Monitor round %d photo analysis failed: %s",
+                         round, result.error().c_str());
             }
         } else {
-            ESP_LOGW(TAG, "WakeGuard round %d/%d camera capture failed", round, rounds);
+            ESP_LOGW(TAG, "Monitor round %d camera capture failed", round);
         }
 
-        std::string prompt = "这是系统定时触发的叫醒任务，第 " + std::to_string(round) + " 次，共 " +
-                             std::to_string(rounds) + " 次。请用一句简短、自然、每次说法不同的中文叫床上的人起床，"
-                             "不要提到系统、摄像头、照片或这段指令。";
-        if (!observed.empty()) {
-            prompt += " 参考刚才摄像头看到的状态：";
-            prompt += observed;
-            prompt += "。请根据这个状态调整叫醒的话；如果已经有人起床，就催还在睡的人。不要照读状态描述。";
+        if (g_monitor_stop.load()) {
+            break;
         }
-        if (!WakeGuardWaitForIdle(5000)) {
-            ESP_LOGW(TAG, "WakeGuard round %d/%d skipped speak: device busy", round, rounds);
-            continue;
+        std::string record = observed.empty() ? "拍照完成，但画面分析失败，这次没看清" : observed;
+        MonitorAppendHistory(round, record);
+        g_monitor_rounds_done.store(round);
+
+        std::string prompt = "这是固件定时监控任务，第 " + std::to_string(round) + " 次。";
+        if (total_rounds > 0) {
+            prompt += "总共 " + std::to_string(total_rounds) + " 次。";
         }
-        Application::GetInstance().SpeakTextPrompt(prompt);
-        ESP_LOGI(TAG, "WakeGuard round %d/%d prompt sent", round, rounds);
+        prompt += " 用户的任务要求：" + task_text + "。";
+        prompt += " 摄像头这次拍到的状态：" + record + "。";
+        if (!previous.empty()) {
+            prompt += " 上一次记录的状态：" + previous + "。";
+        }
+        prompt += " 请按用户的任务要求，用一两句自然口语中文直接提醒或播报；如果状态有变化要指出来。"
+                  "不要提到系统、摄像头、照片或这段指令，不要照读状态原文。";
+
+        if (!MonitorWaitForIdle(5000)) {
+            ESP_LOGW(TAG, "Monitor round %d skipped speak: device busy", round);
+        } else {
+            Application::GetInstance().SpeakTextPrompt(MonitorCleanText(prompt, 1500));
+            ESP_LOGI(TAG, "Monitor round %d prompt sent", round);
+        }
+
+        if (total_rounds > 0 && round >= total_rounds) {
+            break;
+        }
     }
 
-    g_wake_guard_active.store(false);
-    g_wake_guard_stop.store(false);
+    g_monitor_active.store(false);
+    g_monitor_stop.store(false);
     vTaskDelete(nullptr);
 }
 
-bool WakeGuardStart(int minutes, int interval_seconds) {
-    int rounds = (minutes * 60) / interval_seconds;
-    if (rounds < 1) {
-        rounds = 1;
-    }
-    if (rounds > 60) {
-        rounds = 60;
-    }
-    if (g_wake_guard_active.exchange(true)) {
+bool MonitorStart(const std::string& task_text, int interval_seconds, int duration_minutes) {
+    std::string clean_task = MonitorCleanText(task_text, 300);
+    if (clean_task.empty()) {
         return false;
     }
-    g_wake_guard_stop.store(false);
-    g_wake_guard_interval_ms = interval_seconds * 1000;
-    if (xTaskCreate(WakeGuardTask, "wake_guard", 12288, reinterpret_cast<void*>(static_cast<intptr_t>(rounds)),
-                    3, nullptr) != pdPASS) {
-        g_wake_guard_active.store(false);
+    if (g_monitor_active.exchange(true)) {
         return false;
     }
-    ESP_LOGI(TAG, "WakeGuard started: %d rounds, interval %ds", rounds, interval_seconds);
+    int total_rounds = 0;
+    if (duration_minutes > 0) {
+        total_rounds = (duration_minutes * 60) / interval_seconds;
+        if (total_rounds < 1) total_rounds = 1;
+    } else {
+        total_rounds = -1;  // 一直执行，直到 stop
+    }
+    g_monitor_stop.store(false);
+    g_monitor_rounds_done.store(0);
+    g_monitor_interval_ms = interval_seconds * 1000;
+    {
+        std::lock_guard<std::mutex> lock(g_monitor_mutex);
+        g_monitor_task_text = clean_task;
+        g_monitor_last_observed.clear();
+        g_monitor_history.clear();
+    }
+    if (xTaskCreate(MonitorTask, "monitor_task", 12288,
+                    reinterpret_cast<void*>(static_cast<intptr_t>(total_rounds)), 3, nullptr) != pdPASS) {
+        g_monitor_active.store(false);
+        return false;
+    }
+    ESP_LOGI(TAG, "Monitor started: %d rounds (-1=continuous), interval %ds, task=%s",
+             total_rounds, interval_seconds, clean_task.c_str());
     return true;
 }
 
-void WakeGuardStop() {
-    g_wake_guard_stop.store(true);
+void MonitorStop() {
+    g_monitor_stop.store(true);
+}
+
+std::string MonitorStatusText() {
+    std::lock_guard<std::mutex> lock(g_monitor_mutex);
+    std::string out = g_monitor_active.load() ? "监控任务运行中" : "监控任务未运行";
+    out += "，已完成 " + std::to_string(g_monitor_rounds_done.load()) + " 次。";
+    if (!g_monitor_task_text.empty()) {
+        out += "任务：" + g_monitor_task_text + "。";
+    }
+    if (!g_monitor_last_observed.empty()) {
+        out += "最近一次状态：" + g_monitor_last_observed + "。";
+    }
+    if (!g_monitor_history.empty()) {
+        out += "历史记录：" + g_monitor_history;
+    }
+    return out;
 }
 
 void MotorRegisterTools() {
@@ -346,32 +430,51 @@ void MotorRegisterTools() {
             return true;
         });
 
-    mcp.AddTool("self.wake_guard.start",
-        "开始定时叫醒任务：固件本地计时，每隔 interval_seconds 秒拍照一次并让大模型生成一句新的叫醒话术播放。"
-        "当用户说连续 N 分钟、每分钟叫醒/拍照一次时调用；默认每 60 秒一次，执行次数 = minutes*60/interval_seconds。",
+    mcp.AddTool("self.monitor.start",
+        "开始万能定时监控任务：固件本地计时，每隔 interval_seconds 秒自动拍照一次，理解/记录画面状态，并按 task 的要求让大模型生成对应的口语播报或提醒。"
+        "凡是用户要求盯着某物/某人、定时拍照记录状态、每隔几分钟播报一次、叫醒并查看是否起床等需要持续执行的任务都用这个工具。"
+        "task 必须写清楚看什么、怎么判断、看到不同状态该说什么；duration_minutes 为 0 表示一直执行到用户喊停，大于 0 表示执行这么多分钟后自动结束。",
         PropertyList({
-            Property("minutes", kPropertyTypeInteger, 5, 1, 60),
-            Property("interval_seconds", kPropertyTypeInteger, 60, 10, 300),
+            Property("task", kPropertyTypeString, "观察画面中有什么，并简要告诉我当前状态"),
+            Property("interval_seconds", kPropertyTypeInteger, 60, 5, 3600),
+            Property("duration_minutes", kPropertyTypeInteger, 0, 0, 1440),
         }),
         [](const PropertyList& p) -> ToolResult {
-            int minutes = p["minutes"].value<int>();
+            std::string task = p["task"].value<std::string>();
             int interval_seconds = p["interval_seconds"].value<int>();
-            if (!WakeGuardStart(minutes, interval_seconds)) {
-                return std::unexpected("叫醒任务已经在运行");
+            int duration_minutes = p["duration_minutes"].value<int>();
+            if (task.empty()) {
+                return std::unexpected("task 不能为空，要写清楚盯什么、怎么播报");
             }
-            int rounds = (minutes * 60) / interval_seconds;
-            if (rounds < 1) rounds = 1;
-            if (rounds > 60) rounds = 60;
-            return std::string("已开始叫醒任务：共 ") + std::to_string(rounds) + " 次，每 " +
-                   std::to_string(interval_seconds) + " 秒一次，每次会拍照并用大模型生成叫醒话术。";
+            if (!MonitorStart(task, interval_seconds, duration_minutes)) {
+                return std::unexpected("已经有一个监控任务在运行，请先停止再开始新的");
+            }
+            if (duration_minutes > 0) {
+                int rounds = (duration_minutes * 60) / interval_seconds;
+                if (rounds < 1) rounds = 1;
+                return std::string("已开始定时监控：共 ") + std::to_string(rounds) + " 次，每 " +
+                       std::to_string(interval_seconds) + " 秒一次，每次拍照后按任务要求播报。";
+            }
+            return std::string("已开始持续监控：每 ") + std::to_string(interval_seconds) +
+                   " 秒拍照一次并按任务要求播报，直到你说停止。";
         });
 
-    mcp.AddTool("self.wake_guard.stop",
-        "停止正在运行的定时叫醒任务。用户说停止叫醒、取消定时叫醒时调用。",
+    mcp.AddTool("self.monitor.stop",
+        "停止正在运行的定时监控/定时拍照/定时叫醒任务。用户说停止监控、别盯了、停止拍照、取消叫醒时调用。",
         PropertyList(),
         [](const PropertyList&) -> ToolResult {
-            WakeGuardStop();
-            return true;
+            if (!g_monitor_active.load()) {
+                return std::string("当前没有正在运行的监控任务");
+            }
+            MonitorStop();
+            return std::string("已停止定时监控任务");
+        });
+
+    mcp.AddTool("self.monitor.status",
+        "查询当前定时监控任务的状态和最近记录。用户问还在盯吗、刚才拍到了什么、监控记录时调用。",
+        PropertyList(),
+        [](const PropertyList&) -> ToolResult {
+            return MonitorStatusText();
         });
 }
 
