@@ -20,6 +20,8 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include <atomic>
+
 #define TAG "CompactWifiBoardS3Cam"
 
 // ============================================================================
@@ -152,6 +154,133 @@ void MotorInit() {
     MotorCoast();
 }
 
+
+// ============================================================================
+// 定时叫醒任务（固件本地计时，不依赖大模型循环）
+//   语音让大模型调用 self.wake_guard.start(minutes, interval_seconds) 后，
+//   后台任务按间隔抓拍一张照片，先用现有视觉接口判断床上的人有没有起床，
+//   再把观察结果和叫醒要求发给服务端大模型，由大模型生成一句新的叫醒话术并 TTS 播放。
+// ============================================================================
+std::atomic<bool> g_wake_guard_active{false};
+std::atomic<bool> g_wake_guard_stop{false};
+int g_wake_guard_interval_ms = 60000;
+
+bool WakeGuardDelay(int duration_ms) {
+    while (duration_ms > 0 && !g_wake_guard_stop.load()) {
+        int step = duration_ms > 200 ? 200 : duration_ms;
+        vTaskDelay(pdMS_TO_TICKS(step));
+        duration_ms -= step;
+    }
+    return !g_wake_guard_stop.load();
+}
+
+bool WakeGuardWaitForIdle(int timeout_ms) {
+    int waited = 0;
+    while (waited < timeout_ms && !g_wake_guard_stop.load()) {
+        if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+        waited += 200;
+    }
+    return false;
+}
+
+std::string WakeGuardCleanText(const std::string& input, size_t max_bytes) {
+    std::string out;
+    out.reserve(max_bytes < input.size() ? max_bytes : input.size());
+    for (unsigned char c : input) {
+        if (c == '"' || c == '\\') {
+            continue;
+        }
+        if (c < 0x20) {
+            if (!out.empty() && out.back() != ' ') out.push_back(' ');
+            continue;
+        }
+        out.push_back(static_cast<char>(c));
+        if (out.size() >= max_bytes) {
+            break;
+        }
+    }
+    return out;
+}
+
+void WakeGuardTask(void* arg) {
+    int rounds = reinterpret_cast<intptr_t>(arg);
+    const int interval_ms = g_wake_guard_interval_ms;
+
+    for (int round = 1; round <= rounds && !g_wake_guard_stop.load(); ++round) {
+        if (!WakeGuardDelay(interval_ms)) {
+            break;
+        }
+        if (!WakeGuardWaitForIdle(10000)) {
+            ESP_LOGW(TAG, "WakeGuard round %d/%d skipped: device busy", round, rounds);
+            continue;
+        }
+
+        std::string observed;
+        auto camera = Board::GetInstance().GetCamera();
+        if (camera != nullptr && camera->Capture()) {
+            auto result = camera->Explain(
+                "请简要描述照片里床上的人现在是否还在睡觉、是否已经起床，只回答你实际看到的画面状态，不要猜。");
+            if (result) {
+                observed = WakeGuardCleanText(*result, 320);
+                ESP_LOGI(TAG, "WakeGuard round %d/%d photo: %s", round, rounds, observed.c_str());
+            } else {
+                ESP_LOGW(TAG, "WakeGuard round %d/%d photo analysis failed: %s",
+                         round, rounds, result.error().c_str());
+            }
+        } else {
+            ESP_LOGW(TAG, "WakeGuard round %d/%d camera capture failed", round, rounds);
+        }
+
+        std::string prompt = "这是系统定时触发的叫醒任务，第 " + std::to_string(round) + " 次，共 " +
+                             std::to_string(rounds) + " 次。请用一句简短、自然、每次说法不同的中文叫床上的人起床，"
+                             "不要提到系统、摄像头、照片或这段指令。";
+        if (!observed.empty()) {
+            prompt += " 参考刚才摄像头看到的状态：";
+            prompt += observed;
+            prompt += "。请根据这个状态调整叫醒的话；如果已经有人起床，就催还在睡的人。不要照读状态描述。";
+        }
+        if (!WakeGuardWaitForIdle(5000)) {
+            ESP_LOGW(TAG, "WakeGuard round %d/%d skipped speak: device busy", round, rounds);
+            continue;
+        }
+        Application::GetInstance().SpeakTextPrompt(prompt);
+        ESP_LOGI(TAG, "WakeGuard round %d/%d prompt sent", round, rounds);
+    }
+
+    g_wake_guard_active.store(false);
+    g_wake_guard_stop.store(false);
+    vTaskDelete(nullptr);
+}
+
+bool WakeGuardStart(int minutes, int interval_seconds) {
+    int rounds = (minutes * 60) / interval_seconds;
+    if (rounds < 1) {
+        rounds = 1;
+    }
+    if (rounds > 60) {
+        rounds = 60;
+    }
+    if (g_wake_guard_active.exchange(true)) {
+        return false;
+    }
+    g_wake_guard_stop.store(false);
+    g_wake_guard_interval_ms = interval_seconds * 1000;
+    if (xTaskCreate(WakeGuardTask, "wake_guard", 12288, reinterpret_cast<void*>(static_cast<intptr_t>(rounds)),
+                    3, nullptr) != pdPASS) {
+        g_wake_guard_active.store(false);
+        return false;
+    }
+    ESP_LOGI(TAG, "WakeGuard started: %d rounds, interval %ds", rounds, interval_seconds);
+    return true;
+}
+
+void WakeGuardStop() {
+    g_wake_guard_stop.store(true);
+}
+
 void MotorRegisterTools() {
     auto& mcp = McpServer::GetInstance();
 
@@ -214,6 +343,34 @@ void MotorRegisterTools() {
             MotorBrake();
             vTaskDelay(pdMS_TO_TICKS(100));
             MotorCoast();
+            return true;
+        });
+
+    mcp.AddTool("self.wake_guard.start",
+        "开始定时叫醒任务：固件本地计时，每隔 interval_seconds 秒拍照一次并让大模型生成一句新的叫醒话术播放。"
+        "当用户说连续 N 分钟、每分钟叫醒/拍照一次时调用；默认每 60 秒一次，执行次数 = minutes*60/interval_seconds。",
+        PropertyList({
+            Property("minutes", kPropertyTypeInteger, 5, 1, 60),
+            Property("interval_seconds", kPropertyTypeInteger, 60, 10, 300),
+        }),
+        [](const PropertyList& p) -> ToolResult {
+            int minutes = p["minutes"].value<int>();
+            int interval_seconds = p["interval_seconds"].value<int>();
+            if (!WakeGuardStart(minutes, interval_seconds)) {
+                return std::unexpected("叫醒任务已经在运行");
+            }
+            int rounds = (minutes * 60) / interval_seconds;
+            if (rounds < 1) rounds = 1;
+            if (rounds > 60) rounds = 60;
+            return std::string("已开始叫醒任务：共 ") + std::to_string(rounds) + " 次，每 " +
+                   std::to_string(interval_seconds) + " 秒一次，每次会拍照并用大模型生成叫醒话术。";
+        });
+
+    mcp.AddTool("self.wake_guard.stop",
+        "停止正在运行的定时叫醒任务。用户说停止叫醒、取消定时叫醒时调用。",
+        PropertyList(),
+        [](const PropertyList&) -> ToolResult {
+            WakeGuardStop();
             return true;
         });
 }

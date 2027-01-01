@@ -66,7 +66,7 @@ public:
     /**
      * Run the main event loop
      * This function runs in the main task and never returns.
-     * It handles all events including network, state changes, and user interactions.
+     * It handles all events including network, state changes, user interactions.
      */
     void Run();
 
@@ -113,6 +113,24 @@ public:
 
     void Reboot();
     void WakeWordInvoke(const std::string& wake_word);
+
+    // 让设备主动向服务端发送一段文本，由服务端大模型生成回复并通过 TTS 播放。
+    // 仅在设备空闲时执行；调用方可以从后台任务安全调用。
+    void SpeakTextPrompt(const std::string& text) {
+        Schedule([this, text]() {
+            if (!protocol_ || GetDeviceState() != kDeviceStateIdle) {
+                return;
+            }
+            if (!protocol_->IsAudioChannelOpened()) {
+                if (!protocol_->OpenAudioChannel()) {
+                    SetDeviceState(kDeviceStateIdle);
+                    return;
+                }
+            }
+            listening_mode_ = kListeningModeManualStop;
+            protocol_->SendWakeWordDetected(text);
+        });
+    }
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
     bool CanEnterSleepMode();
     void SendMcpMessage(const std::string& payload);
